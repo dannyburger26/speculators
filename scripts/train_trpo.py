@@ -9,6 +9,8 @@ Modes:
   * ``tree`` (default): expand + DeepTree pack + CE/coverage/PG
   * ``slot-ref``: no tree; slot top-k rewards with frozen reference draft
   * ``gold-tree``: eval-protocol tree, clipped PPO on gold A/B (deep-first R_d) + DSpark CE/TV
+  * ``gto``: MegaTree best-first trees, GTO tree-level acceptance-length reward +
+    debiased group-advantage + clipped likelihood-ratio (arXiv:2509.22134)
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import train as train_script  # noqa: E402
 
 from speculators.train.trpo.gold_tree import (  # noqa: E402
     compute_gold_tree_ppo_batch_loss,
+    compute_gto_ppo_batch_loss,
 )
 from speculators.train.trpo.step import (  # noqa: E402
     TRPO_METRIC_KEYS,
@@ -45,11 +48,29 @@ def _parse_args():
         "--trpo-mode",
         type=str,
         default="tree",
-        choices=["tree", "slot-ref", "gold-tree"],
-        help="tree: expand/pack TRPO; slot-ref: slot top-k; gold-tree: A/B PPO.",
+        choices=["tree", "slot-ref", "gold-tree", "gto"],
+        help="tree: expand/pack TRPO; slot-ref: slot top-k; gold-tree: A/B PPO; gto: MegaTree GTO.",
     )
     pre.add_argument("--tree-top-k", type=int, default=4)
     pre.add_argument("--tree-max-nodes", type=int, default=32)
+    pre.add_argument(
+        "--tree-candidate-size",
+        type=int,
+        default=256,
+        help="GTO/MegaTree: per-depth marginal top-C candidate lattice size.",
+    )
+    pre.add_argument(
+        "--gto-eta",
+        type=float,
+        default=1.0,
+        help="GTO Draft Tree Reward smooth-max temperature (inf->max, 0->mean).",
+    )
+    pre.add_argument(
+        "--gto-group-size",
+        type=int,
+        default=4,
+        help="GTO group size for adjacent-anchor advantage standardization.",
+    )
     pre.add_argument(
         "--tree-pack-mode",
         type=str,
@@ -306,6 +327,66 @@ def _install_gold_tree_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any])
     )
 
 
+def _install_gto_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> None:
+    def forward(  # noqa: ANN001
+        self,
+        hidden_states,
+        input_ids,
+        loss_mask,
+        verifier_last_hidden_states,
+        document_ids,
+        position_ids=None,
+        **kwargs,
+    ):
+        loss_config = kwargs.pop("loss_config", trpo_cfg.get("loss_config"))
+        for key in (
+            "gamma",
+            "confidence_head_alpha",
+            "per_position_loss_weight",
+            "dpace_alpha",
+            "max_anchors",
+        ):
+            kwargs.pop(key, None)
+        ref = getattr(self, "_trpo_ref_model", None)
+        if ref is not None:
+            ref_param = next(ref.parameters(), None)
+            if ref_param is not None and ref_param.device != hidden_states.device:
+                ref.to(hidden_states.device)
+            ref.eval()
+        loss, metrics = compute_gto_ppo_batch_loss(
+            self,
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            loss_mask=loss_mask,
+            verifier_last_hidden_states=verifier_last_hidden_states,
+            document_ids=document_ids,
+            position_ids=position_ids,
+            max_anchors=trpo_cfg["max_anchors"],
+            max_trpo_anchors=trpo_cfg["max_trpo_anchors"],
+            tree_candidate_size=trpo_cfg["tree_candidate_size"],
+            tree_budget=trpo_cfg["tree_max_nodes"],
+            gto_eta=trpo_cfg["gto_eta"],
+            gto_group_size=trpo_cfg["gto_group_size"],
+            ppo_clip_eps=trpo_cfg["ppo_clip_eps"],
+            dspark_omega=trpo_cfg["dspark_omega"],
+            reward_gamma=trpo_cfg["reward_gamma"],
+            loss_config=loss_config,
+        )
+        return None, loss, _metric_bundle(loss, metrics)
+
+    draft.forward = forward.__get__(draft, draft.__class__)  # type: ignore[method-assign]
+    logger.info(
+        "Installed GTO forward (candidate=%s budget=%s eta=%s group=%s "
+        "omega=%s clip_eps=%s)",
+        trpo_cfg["tree_candidate_size"],
+        trpo_cfg["tree_max_nodes"],
+        trpo_cfg["gto_eta"],
+        trpo_cfg["gto_group_size"],
+        trpo_cfg["dspark_omega"],
+        trpo_cfg["ppo_clip_eps"],
+    )
+
+
 def _freeze_ref(model: torch.nn.Module) -> torch.nn.Module:
     model.eval()
     for param in model.parameters():
@@ -329,6 +410,9 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
         "kl_coef": float(getattr(args, "kl_coef", 0.1)),
         "dspark_omega": float(getattr(args, "dspark_omega", 0.3)),
         "ppo_clip_eps": float(getattr(args, "ppo_clip_eps", 0.5)),
+        "tree_candidate_size": int(getattr(args, "tree_candidate_size", 256)),
+        "gto_eta": float(getattr(args, "gto_eta", 1.0)),
+        "gto_group_size": int(getattr(args, "gto_group_size", 4)),
         "mode": mode,
     }
     max_steps = int(getattr(args, "max_steps", 0) or 0)
@@ -341,7 +425,7 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
 
     def build_draft_model(*a, **kw):  # noqa: ANN001
         model = orig_build(*a, **kw)
-        if mode in ("slot-ref", "gold-tree"):
+        if mode in ("slot-ref", "gold-tree", "gto"):
             if not ref_path:
                 raise ValueError(
                     f"{mode} mode needs --ref-model-path or --from-pretrained"
@@ -355,6 +439,8 @@ def _patch_build_and_trainer(args: argparse.Namespace) -> None:
             object.__setattr__(model, "_trpo_ref_model", _freeze_ref(ref))
             if mode == "slot-ref":
                 _install_slot_ref_forward(model, trpo_cfg)
+            elif mode == "gto":
+                _install_gto_forward(model, trpo_cfg)
             else:
                 _install_gold_tree_forward(model, trpo_cfg)
             logger.info("Attached frozen reference draft from %s", ref_path)
