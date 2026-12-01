@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -166,6 +167,157 @@ def expand_and_pack_tree(
         mode=pack_mode,
     )
     return ExpandedPackedTree(packed=packed, frontier_parents=frontier_parents)
+
+
+def _gather_full_weight(w: torch.Tensor, full_size: int) -> torch.Tensor:
+    """Gather a dim-0 (vocab) sharded weight [V/tp, R] back to full [V, R].
+
+    Replicated (already full) weights pass through unchanged. Assumes a plain
+    vocab-parallel shard (the DSpark identity-map setting where verifier, draft
+    and target vocabularies coincide at ``full_size``).
+    """
+    if full_size <= 0 or w.shape[0] == full_size:
+        return w
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return w
+    world = torch.distributed.get_world_size()
+    if w.shape[0] * world != full_size:
+        return w  # not a simple dim-0 shard; leave as-is (caller guards)
+    chunks = [torch.empty_like(w) for _ in range(world)]
+    torch.distributed.all_gather(chunks, w)
+    return torch.cat(chunks, dim=0)
+
+
+def _best_first_select(
+    log_probs: torch.Tensor,  # [D, C, C] transfer log-prob (log_softmax over child)
+    candidate_ids: torch.Tensor,  # [D, C] target-vocab candidates
+    root_token_id: int,
+    budget: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Global best-first over a fixed [D, C] candidate lattice (MegaTree).
+
+    Mirrors the inference-side ``_build_tree_best_first_kernel``: the parent of
+    a lattice candidate at depth ``d`` is the candidate at depth ``d-1``; the
+    CxC Markov transition is pre-scored and log_softmaxed; a priority queue pops
+    the globally best (parent, child) edge ``budget`` times, closing ancestors
+    automatically. Returns compact tree tensors (parent ids use 0=root, node ids
+    1..budget), matching ``PackedTree.parent_indices`` indexing directly.
+    """
+    D, C, _ = log_probs.shape
+    width = min(C, max(32, 1 << (budget - 1).bit_length()))
+
+    flat = log_probs.reshape(D * C, C)
+    top_vals, top_slots = flat.topk(width, dim=-1)  # [D*C, width]
+    top_vals = top_vals.view(D, C, width)
+    top_slots = top_slots.view(D, C, width)
+
+    tokens: list[int] = [int(root_token_id)]
+    tree_depths: list[int] = [0]
+    parents: list[int] = [-1]
+    scores: list[float] = [0.0]
+
+    # Each popped node (as a parent) keeps a cursor (d, p, w) into its sorted
+    # children row. Node 0 is the root; its children are the depth-0 lattice.
+    cursor: dict[int, tuple[int, int, int]] = {0: (0, 0, 0)}
+    prefix: dict[int, float] = {0: 0.0}
+
+    heap: list[tuple[float, int]] = []  # (-score, node_id)
+    heapq.heappush(heap, (-(0.0 + float(top_vals[0, 0, 0])), 0))
+
+    for node in range(1, budget + 1):
+        neg, parent_node = heapq.heappop(heap)
+        best = float(-neg)
+        d, p, w = cursor[parent_node]
+        pref = prefix[parent_node]
+        slot = int(top_slots[d, p, w])
+
+        tokens.append(int(candidate_ids[d, slot]))
+        tree_depths.append(d + 1)
+        parents.append(parent_node)
+        scores.append(best)
+
+        # Advance the parent to its next-best child.
+        if w < width - 1:
+            cursor[parent_node] = (d, p, w + 1)
+            heapq.heappush(heap, (-(pref + float(top_vals[d, p, w + 1])), parent_node))
+
+        # The popped child becomes a parent for the next lattice depth.
+        if d + 1 < D:
+            cursor[node] = (d + 1, slot, 0)
+            prefix[node] = best
+            heapq.heappush(heap, (-(best + float(top_vals[d + 1, slot, 0])), node))
+
+    return (
+        torch.tensor(tokens[1:], dtype=torch.long),
+        torch.tensor(parents[1:], dtype=torch.long),
+        torch.tensor(tree_depths[1:], dtype=torch.long),
+        torch.tensor(scores[1:], dtype=torch.float32),
+    )
+
+
+def expand_and_pack_tree_best_first(
+    draft: Any,
+    *,
+    anchor_token_id: int,
+    block_base_logits: torch.Tensor,
+    block_hidden: torch.Tensor,
+    first_draft_slot: int,
+    max_proposal_tokens: int,
+    candidate_size: int,
+    budget: int,
+    pack_mode: PackMode = "leaf-up",
+) -> PackedTree:
+    """MegaTree best-first build: fixed top-C lattice + CxC Markov bilinear + best-first.
+
+    Reproduces the inference-side DSpark MegaTree (``best_first.py`` +
+    ``dspark_tree.py``) so the training tree is topologically identical to the
+    decode tree. Only the vanilla Markov head is supported (best-first consumes
+    the low-rank bilinear ``W1[parent] . W2[child]``). ``pack_mode`` is ignored:
+    best-first already yields exactly ``budget`` prefix-closed nodes.
+    """
+    del pack_mode, block_hidden
+    markov_head = getattr(draft, "markov_head", None)
+    if markov_head is None or getattr(markov_head, "head_type", "vanilla") != "vanilla":
+        raise RuntimeError("best_first requires a vanilla DSpark Markov head")
+
+    device = block_base_logits.device
+    first = int(first_draft_slot)
+    D = int(max_proposal_tokens)
+    depth_logits = block_base_logits[first : first + D]  # [D, V]
+    if depth_logits.shape[0] != D:
+        raise RuntimeError(f"expected {D} draft depths, got {depth_logits.shape[0]}")
+
+    vocab = int(depth_logits.shape[-1])
+    C = min(int(candidate_size), vocab)
+
+    # Per-depth marginal top-C lattice, mapped to target vocabulary.
+    unary, cand_draft_ids = depth_logits.topk(C, dim=-1)  # [D, C]
+    candidate_ids = _draft_ids_to_target(draft, cand_draft_ids)  # [D, C]
+
+    # CxC Markov transition W1[parent] . W2[child].
+    w1 = _gather_full_weight(markov_head.markov_w1.weight, vocab).to(depth_logits.dtype)
+    w2 = _gather_full_weight(markov_head.markov_w2.weight, vocab).to(depth_logits.dtype)
+    parent_ids = torch.empty_like(candidate_ids)
+    parent_ids[0] = int(anchor_token_id)
+    parent_ids[1:] = candidate_ids[:-1]
+
+    parent_emb = w1[parent_ids]  # [D, C, rank]
+    child_emb = w2[candidate_ids]  # [D, C, rank]
+    corrections = torch.bmm(parent_emb, child_emb.transpose(1, 2))  # [D, C, C]
+    scores = corrections + unary.unsqueeze(2)  # [D, C, C]
+    log_probs = torch.log_softmax(scores.float(), dim=-1)
+
+    tokens, parents, depths, path_scores = _best_first_select(
+        log_probs, candidate_ids, int(anchor_token_id), int(budget)
+    )
+    pool_indices = torch.arange(tokens.numel(), dtype=torch.long, device=device)
+    return PackedTree(
+        tokens=tokens.to(device),
+        parent_indices=parents.to(device),
+        depths=depths.to(device),
+        path_scores=path_scores.to(device),
+        pool_indices=pool_indices,
+    )
 
 
 def _target_to_draft_id(draft: Any, token_id: int, *, vocab_size: int) -> int | None:

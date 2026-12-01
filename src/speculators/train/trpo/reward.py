@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -195,3 +196,69 @@ def compute_node_rewards(
     for r in roots:
         _dfs(r)
     return rewards
+
+
+def compute_gto_tree_reward(
+    packed: PackedTree,
+    *,
+    block_target_logits: torch.Tensor,  # [block, V] verifier logits for this anchor block
+    first_draft_slot: int,
+    eta: float = 1.0,
+) -> float:
+    """GTO Draft Tree Reward: smooth-max over per-branch expected acceptance length.
+
+    For each root->leaf path ``S = (x_1, ..., x_l)`` the expected accepted length
+    is ``L = sum_j prod_{k<=j} T(x_k)``, where ``T(x_k)`` is the target model's
+    probability of token ``x_k`` at its draft slot (the block-parallel marginal
+    in DSpark). The tree reward is ``(1/eta) log sum_i exp(eta L_i)`` — a
+    sampling-free differentiable surrogate of decode acceptance length (GTO,
+    arXiv:2509.22134). ``eta`` interpolates max (eta->inf) and mean (eta->0).
+    """
+    n = int(packed.tokens.numel())
+    if n == 0:
+        return 0.0
+
+    tokens = packed.tokens.detach().cpu().tolist()
+    raw_parents = packed.parent_indices.detach().cpu().tolist()
+    parents = [(-1 if int(p) <= 0 else int(p) - 1) for p in raw_parents]
+    depths = packed.depths.detach().cpu().tolist()
+
+    tgt_probs = torch.softmax(block_target_logits.float(), dim=-1).detach().cpu()
+    n_slots = int(tgt_probs.shape[0])
+    vocab = int(tgt_probs.shape[-1])
+
+    tp: list[float] = []
+    for i in range(n):
+        slot = int(first_draft_slot) + int(depths[i]) - 1
+        tok = int(tokens[i])
+        if 0 <= slot < n_slots and 0 <= tok < vocab:
+            tp.append(float(tgt_probs[slot, tok]))
+        else:
+            tp.append(0.0)
+
+    children: list[list[int]] = [[] for _ in range(n)]
+    for i, p in enumerate(parents):
+        if p >= 0:
+            children[p].append(i)
+    leaves = [i for i in range(n) if not children[i]]
+
+    branch_lengths: list[float] = []
+    for leaf in leaves:
+        path: list[int] = []
+        cur = leaf
+        while cur >= 0:
+            path.append(cur)
+            cur = parents[cur]
+        path.reverse()
+        cum = 1.0
+        total = 0.0
+        for idx in path:
+            cum *= tp[idx]
+            total += cum
+        if total > 0.0:
+            branch_lengths.append(total)
+
+    if not branch_lengths:
+        return 0.0
+    L = torch.tensor(branch_lengths, dtype=torch.float32)
+    return float((1.0 / eta) * torch.logsumexp(eta * L, dim=0).item())
