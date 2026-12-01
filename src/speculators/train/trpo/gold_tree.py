@@ -501,7 +501,7 @@ def compute_gto_ppo_batch_loss(
     policy_logits = _apply_markov_to_blocks(
         draft, base_logits, hidden, input_ids, anchored_block_indices, num_blocks
     )
-    dspark_loss, _dspark_metrics = dspark_compute_metrics(
+    dspark_loss, dspark_metrics = dspark_compute_metrics(
         policy_logits,
         targets,
         None,
@@ -521,7 +521,7 @@ def compute_gto_ppo_batch_loss(
                 "trpo_loss": float(loss.detach().item()),
                 "trpo_ce": float(dspark_loss.detach().item()),
             }
-        )
+        ), dspark_metrics
 
     base_blocks = base_logits.view(num_blocks, block, -1)
     hidden_blocks = hidden.view(num_blocks, block, -1)
@@ -537,7 +537,7 @@ def compute_gto_ppo_batch_loss(
         loss = base_logits.sum() * 0.0 + float(dspark_omega) * dspark_loss
         return loss, finalize_trpo_metrics(
             {"trpo_ce": float(dspark_loss.detach().item()), "trpo_loss": float(loss.detach().item())}
-        )
+        ), dspark_metrics
 
     k = min(int(max_trpo_anchors), int(valid_idx.numel()))
     chosen = valid_idx[:k]
@@ -623,7 +623,7 @@ def compute_gto_ppo_batch_loss(
         loss = base_logits.sum() * 0.0 + float(dspark_omega) * dspark_loss
         return loss, finalize_trpo_metrics(
             {"trpo_ce": float(dspark_loss.detach().item()), "trpo_loss": float(loss.detach().item())}
-        )
+        ), dspark_metrics
 
     advantages = normalize_group(debiased, eps=1e-6)
     gto_loss = base_logits.new_zeros(())
@@ -645,4 +645,4 @@ def compute_gto_ppo_batch_loss(
         }
     )
     loss = loss + 0.0 * base_logits.float().sum() * 0.0
-    return loss, metrics
+    return loss, metrics, dspark_metrics

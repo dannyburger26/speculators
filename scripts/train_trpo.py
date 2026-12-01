@@ -142,10 +142,26 @@ def _parse_args():
     return args
 
 
-def _metric_bundle(loss: torch.Tensor, metrics: dict[str, float]) -> dict[str, torch.Tensor]:
+# gto 模式上报的 trpo 字段（去掉恒为 0、无意义的 cov/rank/gold_in_topk/gold_prefix_packed）
+GTO_TRPO_KEYS: tuple[str, ...] = (
+    "trpo_anchors",
+    "trpo_nodes",
+    "trpo_gold_nodes",
+    "trpo_mean_reward_gold",
+    "trpo_pg",
+    "trpo_ce",
+    "trpo_loss",
+)
+
+
+def _metric_bundle(
+    loss: torch.Tensor,
+    metrics: dict[str, float],
+    keys: tuple[str, ...] = TRPO_METRIC_KEYS,
+) -> dict[str, torch.Tensor]:
     counted = {}
     device = loss.device
-    for key in TRPO_METRIC_KEYS:
+    for key in keys:
         counted[f"{key}_sum"] = torch.tensor(
             float(metrics.get(key, 0.0)), device=device
         )
@@ -353,7 +369,7 @@ def _install_gto_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> No
             if ref_param is not None and ref_param.device != hidden_states.device:
                 ref.to(hidden_states.device)
             ref.eval()
-        loss, metrics = compute_gto_ppo_batch_loss(
+        loss, metrics, dspark_metrics = compute_gto_ppo_batch_loss(
             self,
             hidden_states=hidden_states,
             input_ids=input_ids,
@@ -372,7 +388,14 @@ def _install_gto_forward(draft: torch.nn.Module, trpo_cfg: dict[str, Any]) -> No
             reward_gamma=trpo_cfg["reward_gamma"],
             loss_config=loss_config,
         )
-        return None, loss, _metric_bundle(loss, metrics)
+        counted = _metric_bundle(loss, metrics, keys=GTO_TRPO_KEYS)
+        # 合并 dspark 的 token 级 metric（accept_len/accept_rate/full_acc/position_*_acc）
+        # 排除 loss_sum/loss_total，保留 trpo 的 loss（总 loss）
+        for k, v in dspark_metrics.items():
+            if k in ("loss_sum", "loss_total"):
+                continue
+            counted[k] = v.detach() if isinstance(v, torch.Tensor) else v
+        return None, loss, counted
 
     draft.forward = forward.__get__(draft, draft.__class__)  # type: ignore[method-assign]
     logger.info(
