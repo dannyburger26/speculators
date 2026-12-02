@@ -42,11 +42,14 @@ class MarkovHead(nn.Module):
             # Joint [gate; candidate; output] projection over [state; prev_emb; hidden].
             self.joint_proj = nn.Linear(2 * markov_rank + hidden_size, 3 * markov_rank)
         elif head_type == "domino":
-            # Domino-style causal head (arXiv:2605.29707): a standard GRU summarizes
-            # the draft-token embeddings into a prefix state, then a low-rank head
-            # applies a logit-space residual correction conditioned on [hidden; state].
+            # Domino-style (arXiv:2605.29707): a GRU summarizes the draft-token
+            # embeddings into a prefix state, then a low-rank head applies a
+            # logit-space residual correction. The GRU is written by hand
+            # (Linear + sigmoid/tanh) instead of nn.GRU, because Ascend NPU does
+            # not support the fused DynamicGRUV2 op under bfloat16.
             self.gru_hidden = gru_hidden
-            self.gru = nn.GRU(markov_rank, gru_hidden, batch_first=True)
+            self.gru_ih = nn.Linear(markov_rank, 3 * gru_hidden)
+            self.gru_hh = nn.Linear(gru_hidden, 3 * gru_hidden)
             self.corr_w1 = nn.Linear(hidden_size + gru_hidden, corr_rank)
             self.corr_w2 = nn.Linear(corr_rank, draft_vocab_size, bias=False)
 
@@ -80,10 +83,23 @@ class MarkovHead(nn.Module):
             # Domino-style (arXiv:2605.29707): GRU prefix state + low-rank
             # logit-space residual correction. Position k corrects with the
             # state S_{k-1} that precedes token k, matching the accepted-prefix
-            # regime where earlier tokens have already been verified.
+            # regime where earlier tokens have already been verified. The GRU is
+            # unrolled by hand to stay on supported NPU ops (no DynamicGRUV2).
             hidden_states = hidden_states.to(prev_emb.dtype)
             num_blocks, block_size, _ = prev_emb.shape
-            gru_out, _ = self.gru(prev_emb)  # [num_blocks, block_size, gru_hidden]
+            h = prev_emb.new_zeros(num_blocks, self.gru_hidden)
+            gru_out = []
+            for k in range(block_size):
+                gi = self.gru_ih(prev_emb[:, k])  # [num_blocks, 3*gru_hidden]
+                gh = self.gru_hh(h)  # [num_blocks, 3*gru_hidden]
+                gi_r, gi_z, gi_n = gi.chunk(3, dim=-1)
+                gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
+                r = torch.sigmoid(gi_r + gh_r)
+                z = torch.sigmoid(gi_z + gh_z)
+                n = torch.tanh(gi_n + r * gh_n)
+                h = (1.0 - z) * n + z * h
+                gru_out.append(h)
+            gru_out = torch.stack(gru_out, dim=1)  # [num_blocks, block_size, gru_hidden]
             shifted = torch.cat(
                 [gru_out.new_zeros(num_blocks, 1, self.gru_hidden), gru_out[:, :-1, :]],
                 dim=1,
