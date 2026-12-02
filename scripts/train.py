@@ -500,12 +500,19 @@ def build_draft_model(
             # __init__ resolves its own default ("eager") when it is absent.
             config = model_class.config_class.from_pretrained(args.from_pretrained)
             config.transformer_layer_config._attn_implementation = args.draft_attn_impl
+            # Warm-start a different sequential head (e.g. vanilla -> domino): the
+            # CLI head_type overrides the checkpoint config, and strict=False lets
+            # the new head's missing params (gru/corr) stay randomly initialized
+            # while backbone + markov_w1 load from the checkpoint.
+            if getattr(args, "markov_head_type", None) and hasattr(config, "markov_head_type"):
+                config.markov_head_type = args.markov_head_type
             return model_class.from_pretrained(
                 args.from_pretrained,
                 config=config,
                 t2d=t2d,
                 d2t=d2t,
                 verifier=args.verifier_name_or_path,
+                strict=False,
             )
         return model_class.from_pretrained(
             args.from_pretrained,
@@ -1190,7 +1197,7 @@ def parse_args():
         "--markov-head-type",
         type=str,
         default="vanilla",
-        choices=["vanilla", "gated", "rnn"],
+        choices=["vanilla", "gated", "rnn", "domino"],
         help="DSpark: sequential head variant (default: vanilla).",
     )
     parser.add_argument(
