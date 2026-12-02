@@ -236,6 +236,7 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
         config: PretrainedConfig | str | os.PathLike | None = None,
         cache_dir: str | os.PathLike | None = None,
         ignore_mismatched_sizes: bool = False,
+        strict: bool = True,
         force_download: bool = False,
         local_files_only: bool = False,
         token: str | bool | None = None,
@@ -355,6 +356,7 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
                 config=config,
                 cache_dir=cache_dir,
                 ignore_mismatched_sizes=ignore_mismatched_sizes,
+                strict=strict,
                 force_download=force_download,
                 local_files_only=local_files_only,
                 token=token,
@@ -366,6 +368,43 @@ class SpeculatorModel(ClassRegistryMixin, PreTrainedModel):  # type: ignore[misc
                 verifier=verifier,
                 **kwargs,
             )
+
+        if not strict:
+            # Manual strict=False load. HF's from_pretrained does not expose a
+            # `strict` arg (it leaks into model_kwargs and reaches __init__), so
+            # warm-starting a new head (e.g. vanilla -> domino, whose gru/corr
+            # params are absent from the checkpoint) is done by hand, mirroring
+            # the MTP loader pattern.
+            import os as _os
+
+            state_dict: dict = {}
+            ckpt_dir = str(pretrained_model_name_or_path)
+            try:
+                from safetensors.torch import load_file as _load_safetensors
+
+                for _f in sorted(_os.listdir(ckpt_dir)):
+                    if _f.endswith(".safetensors"):
+                        state_dict.update(_load_safetensors(_os.path.join(ckpt_dir, _f)))
+            except ImportError:
+                pass
+            if not state_dict:
+                import torch as _torch
+
+                for _f in sorted(_os.listdir(ckpt_dir)):
+                    if _f.endswith(".bin"):
+                        state_dict.update(
+                            _torch.load(_os.path.join(ckpt_dir, _f), map_location="cpu")
+                        )
+            if not state_dict:
+                raise FileNotFoundError(f"No checkpoint weights found in {ckpt_dir}")
+
+            model = cls(config=config)
+            model.load_state_dict(state_dict, strict=False)
+            if hasattr(model, "load_vocab_mappings"):
+                model.load_vocab_mappings(t2d, d2t)  # type: ignore[operator,attr-defined]
+            if hasattr(model, "load_verifier_weights"):
+                model.load_verifier_weights()  # type: ignore[operator,attr-defined]
+            return model
 
         model: SpeculatorModel = super().from_pretrained(  # type: ignore[misc]
             pretrained_model_name_or_path,
