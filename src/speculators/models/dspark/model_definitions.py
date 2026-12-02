@@ -24,11 +24,13 @@ class MarkovHead(nn.Module):
         markov_rank: int,
         hidden_size: int,
         head_type: str = "vanilla",
+        gru_hidden: int = 1024,
+        corr_rank: int = 256,
     ) -> None:
         super().__init__()
         if markov_rank <= 0:
             raise ValueError(f"markov_rank must be > 0, got {markov_rank}")
-        if head_type not in ("vanilla", "gated", "rnn"):
+        if head_type not in ("vanilla", "gated", "rnn", "domino"):
             raise ValueError(f"Unsupported markov_head_type: {head_type!r}")
         self.head_type = head_type
         self.markov_rank = markov_rank
@@ -39,6 +41,14 @@ class MarkovHead(nn.Module):
         elif head_type == "rnn":
             # Joint [gate; candidate; output] projection over [state; prev_emb; hidden].
             self.joint_proj = nn.Linear(2 * markov_rank + hidden_size, 3 * markov_rank)
+        elif head_type == "domino":
+            # Domino-style causal head (arXiv:2605.29707): a standard GRU summarizes
+            # the draft-token embeddings into a prefix state, then a low-rank head
+            # applies a logit-space residual correction conditioned on [hidden; state].
+            self.gru_hidden = gru_hidden
+            self.gru = nn.GRU(markov_rank, gru_hidden, batch_first=True)
+            self.corr_w1 = nn.Linear(hidden_size + gru_hidden, corr_rank)
+            self.corr_w2 = nn.Linear(corr_rank, draft_vocab_size, bias=False)
 
     def prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
         """Look up W1 embeddings for the given previous-token ids."""
@@ -65,6 +75,21 @@ class MarkovHead(nn.Module):
                 self.gate_proj(torch.cat([hidden_states, prev_emb], dim=-1))
             )
             return self.markov_w2(gate * prev_emb)
+
+        if self.head_type == "domino":
+            # Domino-style (arXiv:2605.29707): GRU prefix state + low-rank
+            # logit-space residual correction. Position k corrects with the
+            # state S_{k-1} that precedes token k, matching the accepted-prefix
+            # regime where earlier tokens have already been verified.
+            hidden_states = hidden_states.to(prev_emb.dtype)
+            num_blocks, block_size, _ = prev_emb.shape
+            gru_out, _ = self.gru(prev_emb)  # [num_blocks, block_size, gru_hidden]
+            shifted = torch.cat(
+                [gru_out.new_zeros(num_blocks, 1, self.gru_hidden), gru_out[:, :-1, :]],
+                dim=1,
+            )
+            cat = torch.cat([hidden_states, shifted], dim=-1)
+            return self.corr_w2(torch.nn.functional.silu(self.corr_w1(cat)))
 
         # rnn: maintain a recurrent state across block positions.
         hidden_states = hidden_states.to(prev_emb.dtype)

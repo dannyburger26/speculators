@@ -45,11 +45,12 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             "Set to 0 to disable the sequential head (pure DFlash drafting)."
         ),
     )
-    markov_head_type: Literal["vanilla", "gated", "rnn"] = Field(
+    markov_head_type: Literal["vanilla", "gated", "rnn", "domino"] = Field(
         default="vanilla",
         description=(
             "Sequential head variant: 'vanilla' (first-order Markov bias), 'gated' "
-            "(hidden-gated bias), or 'rnn' (recurrent state over the block)."
+            "(hidden-gated bias), 'rnn' (recurrent state over the block), or "
+            "'domino' (GRU prefix state + low-rank logit correction)."
         ),
     )
 
